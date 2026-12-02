@@ -12,9 +12,11 @@ a later successful flush drains it; nothing ever blocks a turn.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import threading
+import uuid
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -58,6 +60,32 @@ def extract_candidates(user_content: str, assistant_content: str) -> List[Dict[s
     return cands
 
 
+def _acknowledged_append(result: Any, namespace: str) -> bool:
+    """Recognize only the governed sm_add_fact acknowledgement."""
+    if not isinstance(result, dict) or result.get("isError", False) is not False:
+        return False
+    if "structuredContent" in result:
+        ack = result["structuredContent"]
+    else:
+        blocks = result.get("content")
+        if (not isinstance(blocks, list) or len(blocks) != 1
+                or not isinstance(blocks[0], dict) or blocks[0].get("type") != "text"):
+            return False
+        try:
+            ack = json.loads(blocks[0].get("text", ""))
+        except (TypeError, ValueError):
+            return False
+    if not isinstance(ack, dict) or ack.get("ok") is not True:
+        return False
+    fact_id = ack.get("fact_id")
+    receipt = ack.get("receipt")
+    if not isinstance(fact_id, str) or not fact_id.strip() or not isinstance(receipt, dict):
+        return False
+    receipt_id = receipt.get("receipt_id")
+    return (isinstance(receipt_id, str) and bool(receipt_id.strip())
+            and receipt.get("operation") == "append" and receipt.get("namespace") == namespace)
+
+
 class CaptureQueue:
     """Queues pattern-matched user utterances and flushes them through MCP
     sm_add_fact. No durability or truth assessment is performed."""
@@ -82,6 +110,7 @@ class CaptureQueue:
                         continue
                     self._seen.add(cand["content_hash"])
                     cand["session_id"] = session_id
+                    cand["idempotency_key"] = str(uuid.uuid4())
                     self._queue.append(cand)
                     if len(self._queue) > _MAX_QUEUE:
                         self._queue.pop(0)
@@ -107,10 +136,18 @@ class CaptureQueue:
                     # source references as external evidence requiring a trusted
                     # immutable-object resolver (verified: passing one fails closed).
                     # Provenance lives in the server's receipt, not client claims.
-                    mcp.tool_call("sm_add_fact", {
+                    namespace = cand.get("namespace", "conversation")
+                    result = mcp.tool_call("sm_add_fact", {
                         "content": cand["content"],
-                        "namespace": cand.get("namespace", "conversation"),
+                        "namespace": namespace,
+                        "idempotency_key": cand["idempotency_key"],
                     })
+                    if not _acknowledged_append(result, namespace):
+                        # Defer one item without blocking later captures forever.
+                        self._queue.remove(cand)
+                        self._queue.append(cand)
+                        logger.debug("capture deferred: append not acknowledged")
+                        break
                     stored += 1
                     self._queue.remove(cand)
                 except Exception as exc:  # noqa: BLE001 - keep unflushed, retry later
