@@ -7,6 +7,7 @@ Field defaults are strings per the generic renderer's convention.
 from __future__ import annotations
 
 from plugins.memory.config_schema import (
+    KIND_BOOL,
     KIND_NUMBER,
     KIND_TEXT,
     ProviderConfigSchema,
